@@ -1,0 +1,35 @@
+# Model weights, GGUF exports, and large profiling arrays
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.npz
+
+# Local working exports and profiling scratch outputs
+qwen-0.5b/
+qwen2.5-7b-permuted/
+*-permuted/
+mlp_profile_summary.json
+
+# Upstream llama.cpp checkout and CMake build directories
+llama.cpp/
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
