@@ -60,6 +60,168 @@ index 92a4d1fd2..1c46e01b3 100644
  
      bool single_turn       = false; // single turn chat conversation
  
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index f486d2756..e67a45610 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -264,6 +264,58 @@ static __global__ void dequantize_block_mxfp4(const void * __restrict__ vx, dst_
+     dequantize_mxfp4(vx, i, yy + i*QK_K, threadIdx.x);
+ }
+ 
++// Non-contiguous (strided) QK_K super-block dequantization for K-quants and IQ-quants (e.g. sliced ffn_down views on Volta/cuBLAS).
++struct dequant_q2_K_op    { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_q2_K(vx, ib, yy, tid); } };
++struct dequant_q3_K_op    { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_q3_K(vx, ib, yy, tid); } };
++struct dequant_q4_K_op    { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_q4_K(vx, ib, yy, tid); } };
++struct dequant_q5_K_op    { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_q5_K(vx, ib, yy, tid); } };
++struct dequant_q6_K_op    { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_q6_K(vx, ib, yy, tid); } };
++struct dequant_iq2_xxs_op { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_iq2_xxs(vx, ib, yy, tid); } };
++struct dequant_iq2_xs_op  { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_iq2_xs(vx, ib, yy, tid); } };
++struct dequant_iq2_s_op   { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_iq2_s(vx, ib, yy, tid); } };
++struct dequant_iq3_xxs_op { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_iq3_xxs(vx, ib, yy, tid); } };
++struct dequant_iq3_s_op   { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_iq3_s(vx, ib, yy, tid); } };
++struct dequant_iq1_s_op   { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_iq1_s(vx, ib, yy, tid); } };
++struct dequant_iq1_m_op   { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_iq1_m(vx, ib, yy, tid); } };
++struct dequant_iq4_xs_op  { template<typename dst_t> __device__ __forceinline__ static void apply(const void * vx, int64_t ib, dst_t * yy, int tid) { dequantize_iq4_xs(vx, ib, yy, tid); } };
++
++template <typename op_t, typename dst_t>
++static __global__ void dequantize_block_k_nc(
++        const void * __restrict__ vx, dst_t * __restrict__ yy,
++        const int64_t ne00, const int64_t ne01,
++        const int64_t ne0203, const uint3 ne02,
++        const int64_t s01, const int64_t s02, const int64_t s03) {
++    const int64_t nb0 = ne00 / QK_K;
++    for (int64_t i0203 = blockIdx.z; i0203 < ne0203; i0203 += gridDim.z) {
++        const uint2 dm = fast_div_modulo((uint32_t) i0203, ne02);
++        const int64_t i02 = dm.y;
++        const int64_t i03 = dm.x;
++        for (int64_t i01 = blockIdx.y; i01 < ne01; i01 += gridDim.y) {
++            const int64_t ibx0 = i03*s03 + i02*s02 + i01*s01;
++            dst_t * y_row = yy + (i0203*ne01 + i01)*ne00;
++            for (int64_t ib0 = blockIdx.x; ib0 < nb0; ib0 += gridDim.x) {
++                op_t::apply(vx, ibx0 + ib0, y_row + ib0*QK_K, threadIdx.x);
++            }
++        }
++    }
++}
++
++template <typename op_t, int nthreads, typename dst_t>
++static void dequantize_block_k_nc_cuda(const void * vx, dst_t * y,
++        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
++        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
++    GGML_ASSERT(ne00 % QK_K == 0);
++    const int64_t nb0 = ne00 / QK_K;
++    const int64_t ne0203 = ne02*ne03;
++    const uint3 ne02_fdv = init_fastdiv_values(ne02);
++    const dim3 num_blocks(
++        (unsigned int) std::min(nb0,    (int64_t) 65535),
++        (unsigned int) std::min(ne01,   (int64_t) 65535),
++        (unsigned int) std::min(ne0203, (int64_t) 65535));
++    dequantize_block_k_nc<op_t><<<num_blocks, nthreads, 0, stream>>>(
++        vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03);
++}
++
+ template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+ static void dequantize_block_cuda(const void * vx, dst_t * y,
+         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+@@ -751,6 +803,32 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
+             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
+         case GGML_TYPE_Q8_0:
+             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
++        case GGML_TYPE_Q2_K:
++            return dequantize_block_k_nc_cuda<dequant_q2_K_op, 64>;
++        case GGML_TYPE_Q3_K:
++            return dequantize_block_k_nc_cuda<dequant_q3_K_op, 64>;
++        case GGML_TYPE_Q4_K:
++            return dequantize_block_k_nc_cuda<dequant_q4_K_op, 32>;
++        case GGML_TYPE_Q5_K:
++            return dequantize_block_k_nc_cuda<dequant_q5_K_op, 64>;
++        case GGML_TYPE_Q6_K:
++            return dequantize_block_k_nc_cuda<dequant_q6_K_op, 64>;
++        case GGML_TYPE_IQ2_XXS:
++            return dequantize_block_k_nc_cuda<dequant_iq2_xxs_op, 32>;
++        case GGML_TYPE_IQ2_XS:
++            return dequantize_block_k_nc_cuda<dequant_iq2_xs_op, 32>;
++        case GGML_TYPE_IQ2_S:
++            return dequantize_block_k_nc_cuda<dequant_iq2_s_op, 32>;
++        case GGML_TYPE_IQ3_XXS:
++            return dequantize_block_k_nc_cuda<dequant_iq3_xxs_op, 32>;
++        case GGML_TYPE_IQ3_S:
++            return dequantize_block_k_nc_cuda<dequant_iq3_s_op, 32>;
++        case GGML_TYPE_IQ1_S:
++            return dequantize_block_k_nc_cuda<dequant_iq1_s_op, 32>;
++        case GGML_TYPE_IQ1_M:
++            return dequantize_block_k_nc_cuda<dequant_iq1_m_op, 32>;
++        case GGML_TYPE_IQ4_XS:
++            return dequantize_block_k_nc_cuda<dequant_iq4_xs_op, 32>;
+         case GGML_TYPE_F8_E4M3:
+             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+         case GGML_TYPE_BF16:
+@@ -782,6 +860,32 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
+             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
+         case GGML_TYPE_Q8_0:
+             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
++        case GGML_TYPE_Q2_K:
++            return dequantize_block_k_nc_cuda<dequant_q2_K_op, 64>;
++        case GGML_TYPE_Q3_K:
++            return dequantize_block_k_nc_cuda<dequant_q3_K_op, 64>;
++        case GGML_TYPE_Q4_K:
++            return dequantize_block_k_nc_cuda<dequant_q4_K_op, 32>;
++        case GGML_TYPE_Q5_K:
++            return dequantize_block_k_nc_cuda<dequant_q5_K_op, 64>;
++        case GGML_TYPE_Q6_K:
++            return dequantize_block_k_nc_cuda<dequant_q6_K_op, 64>;
++        case GGML_TYPE_IQ2_XXS:
++            return dequantize_block_k_nc_cuda<dequant_iq2_xxs_op, 32>;
++        case GGML_TYPE_IQ2_XS:
++            return dequantize_block_k_nc_cuda<dequant_iq2_xs_op, 32>;
++        case GGML_TYPE_IQ2_S:
++            return dequantize_block_k_nc_cuda<dequant_iq2_s_op, 32>;
++        case GGML_TYPE_IQ3_XXS:
++            return dequantize_block_k_nc_cuda<dequant_iq3_xxs_op, 32>;
++        case GGML_TYPE_IQ3_S:
++            return dequantize_block_k_nc_cuda<dequant_iq3_s_op, 32>;
++        case GGML_TYPE_IQ1_S:
++            return dequantize_block_k_nc_cuda<dequant_iq1_s_op, 32>;
++        case GGML_TYPE_IQ1_M:
++            return dequantize_block_k_nc_cuda<dequant_iq1_m_op, 32>;
++        case GGML_TYPE_IQ4_XS:
++            return dequantize_block_k_nc_cuda<dequant_iq4_xs_op, 32>;
+         case GGML_TYPE_F8_E4M3:
+             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+         case GGML_TYPE_F16:
+@@ -813,6 +917,32 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
+             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
+         case GGML_TYPE_Q8_0:
+             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
++        case GGML_TYPE_Q2_K:
++            return dequantize_block_k_nc_cuda<dequant_q2_K_op, 64>;
++        case GGML_TYPE_Q3_K:
++            return dequantize_block_k_nc_cuda<dequant_q3_K_op, 64>;
++        case GGML_TYPE_Q4_K:
++            return dequantize_block_k_nc_cuda<dequant_q4_K_op, 32>;
++        case GGML_TYPE_Q5_K:
++            return dequantize_block_k_nc_cuda<dequant_q5_K_op, 64>;
++        case GGML_TYPE_Q6_K:
++            return dequantize_block_k_nc_cuda<dequant_q6_K_op, 64>;
++        case GGML_TYPE_IQ2_XXS:
++            return dequantize_block_k_nc_cuda<dequant_iq2_xxs_op, 32>;
++        case GGML_TYPE_IQ2_XS:
++            return dequantize_block_k_nc_cuda<dequant_iq2_xs_op, 32>;
++        case GGML_TYPE_IQ2_S:
++            return dequantize_block_k_nc_cuda<dequant_iq2_s_op, 32>;
++        case GGML_TYPE_IQ3_XXS:
++            return dequantize_block_k_nc_cuda<dequant_iq3_xxs_op, 32>;
++        case GGML_TYPE_IQ3_S:
++            return dequantize_block_k_nc_cuda<dequant_iq3_s_op, 32>;
++        case GGML_TYPE_IQ1_S:
++            return dequantize_block_k_nc_cuda<dequant_iq1_s_op, 32>;
++        case GGML_TYPE_IQ1_M:
++            return dequantize_block_k_nc_cuda<dequant_iq1_m_op, 32>;
++        case GGML_TYPE_IQ4_XS:
++            return dequantize_block_k_nc_cuda<dequant_iq4_xs_op, 32>;
+         case GGML_TYPE_F8_E4M3:
+             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+         case GGML_TYPE_BF16:
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index d1e04addc..4a41ba3f4 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
