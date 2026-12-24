@@ -68,6 +68,19 @@ All runs use the exact same permuted GGUF (`qwen2.5-7b-permuted-q4_k_m.gguf`, `4
 
 Across all three schedules, stock `ggml_view_2d` slicing captures **89%–93%** of the theoretical bandwidth ceiling on CPU and **71%–82%** on GPU without any custom sparse kernels.
 
+#### Cross-Hardware Validation (`bookends_plus_mid75`, `27.08%` MLP / `21.55%` streamed bytes skipped, `+27.46%` BW ceiling)
+
+Validated across 4 memory subsystems (`llama-bench -p 512 -n 128`, same `qwen2.5-7b-permuted-q4_k_m.gguf` checkpoint; CPU runs use `-ngl 0 --repack 0 -nopo 1`):
+
+| Hardware (Memory / Arch) | Baseline `tg128` | Sliced `tg128` | `tg128` Speedup | Baseline `pp512` | Sliced `pp512` | `pp512` Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RTX 4070 Ti SUPER** (16 GB GDDR6X, SM 8.9) | `119.21 ± 0.44` | `145.91 ± 2.36` | **`+22.40%`** | `7229.2 ± 194.8` | `8841.1 ± 158.2` | **`+22.30%`** |
+| **Tesla V100-PCIE-32GB** (32 GB HBM2, SM 7.0) | `112.13 ± 0.07` | `133.86 ± 0.09` | **`+19.38%`** | `2646.5 ± 66.3` | `3397.1 ± 41.5` | **`+28.36%`** |
+| **Intel Core i9-14900KS** (DDR5, AVX2) | `15.16 ± 0.12` | `18.87 ± 0.00` | **`+24.47%`** | `119.85 ± 0.26` | `156.13 ± 0.40` | **`+30.27%`** |
+| **AMD Ryzen 9 5900X** (DDR4, AVX2) | `6.88 ± 0.19` | `8.17 ± 0.23` | **`+18.75%`** | `105.62 ± 2.37` | `132.48 ± 12.42` | **`+25.43%`** |
+
+*(On Volta SM 7.0, `pp512` runs via cuBLAS FP16 Tensor Cores using the patch's strided `QK_K` dequantizer in `convert.cu`, while `tg128` runs via DP4A `mmvq`.)*
+
 #### Held-Out Quality vs. Skip Rate (`verify_and_permute_mlp.py`, FP32 pre-quantization)
 
 | Schedule | MLP Skipped | Overall PPL | `code` PPL | `structured` PPL | `english_prose` PPL | `japanese` PPL | Mean KL |
@@ -115,7 +128,7 @@ This work builds directly on insights from contextual activation sparsity and st
 4. **Next steps:**
    - **Macro-balanced per-bucket calibration** (equal token weight per domain) and larger multi-domain corpora (WikiText-2, HumanEval, Multilingual).
    - **Pre-layer / early-exit routing** (predicting whether a token needs full width from the residual stream before running all 28 sliced layers) to eliminate the double-pass cost of post-hoc fallback.
-   - **Multi-architecture & HBM validation** (14B/32B models, HBM2/HBM3 datacenter GPUs, and Apple Silicon unified memory).
+   - **Larger models & additional memory architectures** (14B/32B dense models, HBM3 datacenter GPUs, and Apple Silicon unified memory).
 
 ---
 
