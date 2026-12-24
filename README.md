@@ -17,6 +17,16 @@ Because SwiGLU MLPs are invariant to simultaneous permutation of intermediate ne
 
 ---
 
+## Model Compatibility
+
+Because simultaneous permutation of the intermediate MLP dimension (`d_ff`) is a structural property of the feed-forward block, this technique applies generally to any dense decoder LLM using a SwiGLU / gated MLP (`gate_proj`, `up_proj`, `down_proj` — e.g., Llama 3.x, Qwen 2.5/3, Mistral, Gemma 2/3, DeepSeek dense models, Yi):
+
+- **Tested end-to-end:** `Qwen/Qwen2.5-7B` (`28` layers, `d_ff = 18944`, `Q4_K_M`) is the only model profiled, permuted, quantized, and benchmarked end-to-end so far.
+- **Other dense SwiGLU models:** Any dense model whose Hugging Face checkpoint exposes `model.layers[i].mlp.{gate_proj,up_proj,down_proj}` and whose `llama.cpp` graph passes `ffn_gate`, `ffn_up`, and `ffn_down` through `build_ffn` with `LLM_FFN_PAR` is expected to work directly, though none have been benchmarked yet.
+- **Two-matrix MLPs & MoE:** Standard two-matrix GELU/ReLU FFNs share the same permutation invariance on `up_proj` rows and `down_proj` columns, and MoE models share the same property per expert — however, the scripts and `llama.cpp` patch in this repository target dense SwiGLU models only.
+
+---
+
 ## Numerical Precision Note
 
 Permuting `gate_proj` rows, `up_proj` rows, and `down_proj` columns is **mathematically invariant under exact arithmetic**, but **not bit-identical ("lossless")** under IEEE-754 floating point because reordering `down_proj` columns changes the reduction order of `n_ff` products inside GEMM/GEMV kernels.
@@ -211,3 +221,25 @@ LLAMA_TRUNK_FALLBACK_PROB=0.5 \
   --trunk-fallback-prob 0.5 \
   -ngl 99
 ```
+
+### Generating a Schedule for a Different Model
+
+The bundled JSON files under `schedules/` are specific to `Qwen/Qwen2.5-7B` (`28` layers, `d_ff = 18944`) and will fail startup validation on models with a different layer count or `n_ff`. To generate a permuted checkpoint and matching schedule for another dense SwiGLU model on Hugging Face:
+
+```bash
+# 1. Profile per-layer dead neurons and top-k weighted contribution
+python profile_mlp_trunks.py \
+  --model <hf-org/model-name> \
+  --output-dir ./profile_out
+
+# 2. Permute, verify pre-slicing equivalence, evaluate built-in (or custom) schedules, and export
+python verify_and_permute_mlp.py \
+  --model <hf-org/model-name> \
+  --stats ./profile_out/mlp_profile_stats.npz \
+  --block-align 256 \
+  --export-dir ./model-permuted \
+  --export-schedule bookends_conservative
+```
+
+- **Block alignment (`--block-align`):** Keep `--block-align 256` for GGUF K-quants (`Q4_K_M`, `Q5_K_M`, `Q6_K`), or set `--block-align 32` for legacy 32-element block quants (`Q4_0`, `Q8_0`) and `--block-align 1` for unquantized `F16`/`BF16`. (Note: `llama.cpp` logs a warning if `active_k % 256 != 0` and enforces divisibility by `ggml_blck_size(ffn_down->type)` at load time.)
+- **Picking per-layer `active_k`:** Inspect the per-layer `Top10%` / `Top25%` / `Top50%` / `Top75%` capture table from `profile_mlp_trunks.py` (and `global_dead_neuron_frac` in `mlp_profile_summary.json`), plus the per-bucket PPL/KL table from `verify_and_permute_mlp.py`. To test a custom curve tailored to your model's sparsity profile, pass `--schedule-json my_schedules.json` (mapping a schedule name to either an explicit `n_layer`-length list of `active_k` values/ratios or `{"early", "shoulder", "middle"}` ratios) and export with `--export-schedule <name>`.
