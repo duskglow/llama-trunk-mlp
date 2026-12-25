@@ -179,7 +179,7 @@ python verify_and_permute_mlp.py \
 ```bash
 git clone https://github.com/ggml-org/llama.cpp.git
 cd llama.cpp
-git checkout 1d113fe07
+git checkout 237d04487
 git apply ../patches/llama-cpp-mlp-trunk-slicing.patch
 
 # CUDA build (set CMAKE_CUDA_ARCHITECTURES to match your GPU, e.g., 89 for RTX 40-series)

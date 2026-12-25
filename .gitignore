@@ -11,6 +11,7 @@ qwen-0.5b/
 qwen2.5-7b-permuted/
 *-permuted/
 mlp_profile_summary.json
+patches/sync_conflict_report.md
 
 # Upstream llama.cpp checkout and CMake build directories
 llama.cpp/
